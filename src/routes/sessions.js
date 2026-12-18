@@ -40,7 +40,7 @@ router.delete('/:id', asyncHandler(async (req, res) => {
 }));
 
 router.get('/:id/qr', asyncHandler(async (req, res) => {
-  if (!sessionManager.has(req.params.id)) {
+  if (!sessionManager.has(req.params.id) || sessionManager.isLoggedOut(req.params.id)) {
     await sessionManager.boot(req.params.id);
   }
 

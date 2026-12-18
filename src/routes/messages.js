@@ -4,6 +4,7 @@ const sessionManager = require('../services/sessionManager');
 const { normalizeWaId } = require('../lib/waId');
 const { serializeMessage } = require('../lib/serialize');
 const { buildOutgoingMedia } = require('../lib/media');
+const { sendWithLidFallback } = require('../lib/send');
 const { success } = require('../lib/response');
 const { httpError } = require('../errors');
 const { asyncHandler } = require('../middleware/errorHandler');
@@ -48,7 +49,7 @@ router.post('/', asyncHandler(async (req, res) => {
   let result;
 
   try {
-    result = await session.client.sendMessage(to, message);
+    result = await sendWithLidFallback(session.client, to, message);
   } catch (error) {
     logger.error('sendMessage text failed', {
       sessionId,
@@ -83,7 +84,7 @@ router.post('/media', asyncHandler(async (req, res) => {
   let result;
 
   try {
-    result = await session.client.sendMessage(to, media, {
+    result = await sendWithLidFallback(session.client, to, media, {
       caption: body.caption || body.message || undefined,
       sendMediaAsDocument: body.asDocument === true,
       sendMediaAsSticker: body.asSticker === true,

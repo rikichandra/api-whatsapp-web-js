@@ -27,7 +27,6 @@ const AUTH_STUCK_MS = 120000;
 
 // Retry backoff: 5s, 10s, 20s, 40s, 60s (capped), +/-20% jitter.
 const RECONNECT_BASE_DELAY_MS = 5000;
-const RECONNECT_LOGOUT_BASE_DELAY_MS = 2500;
 const RECONNECT_MAX_DELAY_MS = 60000;
 const RECONNECT_MAX_ATTEMPTS = 5;
 
@@ -41,6 +40,7 @@ function nowIso() {
 
 function classifyInitError(message = '') {
   const msg = String(message);
+  if (msg === 'LOGOUT') return 'logout';
   if (/already running for/i.test(msg)) return 'browser_already_running';
   if (/Failed to launch the browser process|Failed to launch/i.test(msg)) return 'browser_launch_failed';
   if (/net::ERR_|ERR_NETWORK_CHANGED|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE/i.test(msg)) return 'network_error';
@@ -284,6 +284,35 @@ class SessionManager {
     }
   }
 
+  /** True after WhatsApp logged this session out; only an explicit request restarts it. */
+  isLoggedOut(sessionId) {
+    return Boolean(this.sessions.get(sessionId)?.loggedOut);
+  }
+
+  /**
+   * The pin can be skipped without any error (webVersionCache is strict: false, and only
+   * the exact web.whatsapp.com/ URL is intercepted), so report what actually loaded.
+   */
+  async checkWebVersion(sessionId, session, client) {
+    if (session.webVersionChecked || !config.webVersion) return;
+    session.webVersionChecked = true;
+
+    try {
+      const loaded = await client.getWWebVersion();
+      const normalize = (version) => String(version).replace(/-(alpha|beta)$/, '');
+      if (normalize(loaded) === normalize(config.webVersion)) {
+        logger.info('WEB_VERSION_OK', { sessionId, loaded });
+      } else {
+        logger.warn('WEB_VERSION_MISMATCH: pinned version was not used', {
+          sessionId, pinned: config.webVersion, loaded,
+        });
+      }
+    } catch (error) {
+      session.webVersionChecked = false;
+      logger.warn('WEB_VERSION_CHECK_FAILED', { sessionId, message: error.message });
+    }
+  }
+
   async waitForBoot(sessionId, timeoutMs = 45000) {
     const started = Date.now();
 
@@ -317,6 +346,7 @@ class SessionManager {
         session.qrDataUri = await qrcode.toDataURL(qr);
         session.status = 'qr';
         logger.info('session qr ready', { sessionId });
+        await this.checkWebVersion(sessionId, session, client);
       } catch (error) {
         logger.error('failed to render qr', { sessionId, message: error.message });
       }
@@ -349,6 +379,7 @@ class SessionManager {
       session.qrDataUri = null;
       this.reconnectCounts.delete(sessionId);
       logger.info('SESSION_INIT_SUCCESS', { sessionId, timestamp: nowIso() });
+      this.checkWebVersion(sessionId, session, client);
     });
 
     client.on('disconnected', (reason) => {
@@ -359,7 +390,13 @@ class SessionManager {
       session.readyAt = null;
       session.qrDataUri = null;
       logger.warn('session disconnected', { sessionId, reason });
-      this.handleFailure(sessionId, session, String(reason || 'disconnected'));
+
+      // WhatsApp revoked the link. Retrying only produces new QR codes nobody asked for,
+      // and repeated link attempts risk getting the number restricted.
+      session.loggedOut = reason === 'LOGOUT';
+      this.handleFailure(sessionId, session, String(reason || 'disconnected'), {
+        retry: !session.loggedOut,
+      });
     });
   }
 
@@ -370,6 +407,9 @@ class SessionManager {
    */
   async handleFailure(sessionId, session, rawReason, { retry = true } = {}) {
     if (this.sessions.get(sessionId) !== session) return;
+    // One session fails once: a later initialize() rejection must not re-schedule a retry.
+    if (session.failed) return;
+    session.failed = true;
 
     const reason = classifyInitError(rawReason);
     const attempt = (this.reconnectCounts.get(sessionId) || 0) + 1;
@@ -414,9 +454,7 @@ class SessionManager {
     }
     this.reconnectCounts.set(sessionId, count);
 
-    const isLogout = String(reason).toUpperCase().includes('LOGOUT');
-    const base = isLogout ? RECONNECT_LOGOUT_BASE_DELAY_MS : RECONNECT_BASE_DELAY_MS;
-    const exponential = Math.min(base * (2 ** (count - 1)), RECONNECT_MAX_DELAY_MS);
+    const exponential = Math.min(RECONNECT_BASE_DELAY_MS * (2 ** (count - 1)), RECONNECT_MAX_DELAY_MS);
     const jitter = Math.floor(exponential * 0.2 * Math.random());
     const delay = exponential + jitter;
 
